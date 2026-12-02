@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Test stand-in for kubectl: pods are local Docker containers, so the remote scripts run for real.
+set -u
+echo "$*" >>"$TEST_DIR/kubectl.log"
+args=()
+for a in "$@"; do case "$a" in --context=*|--namespace=*|--request-timeout=*) ;; *) args+=("$a") ;; esac; done
+set -- "${args[@]}"
+verb="$1"; shift
+case "$verb" in
+  config) case "$*" in current-context) echo test-ctx ;; *) echo test-ns ;; esac ;;
+  get)
+    case "$*" in
+      *phase*) echo Running ;;
+      *metadata.uid*) echo "uid $(docker ps -a --filter label=kubectl-sniff-test --filter name=sniff- --format '{{.Names}}' | tr '\n' ' ')" ;;
+      *)
+        name=$(sed -n "s/.*@.name=='\([^']*\)'.*/\1/p" <<<"$*")
+        case "$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)" in
+          running) echo '{"running":{}}' ;; exited) echo '{"terminated":{}}' ;;
+        esac ;;
+    esac ;;
+  debug)
+    while [[ "$1" != -- ]]; do case "$1" in --container=*) name="${1#*=}" ;; esac; shift; done; shift
+    docker run -d --network none --label kubectl-sniff-test --name "$name" \
+      -v "$TEST_DIR/tcpdump:/usr/bin/tcpdump:ro" "$TEST_IMAGE" "$@" >/dev/null ;;
+  exec)
+    flags=() c="$TEST_POD"
+    while [[ "$1" != -- ]]; do case "$1" in -i) flags+=(-i) ;; -c) c="$2"; shift ;; esac; shift; done; shift
+    exec docker exec ${flags[@]+"${flags[@]}"} "$c" "$@" ;;
+esac

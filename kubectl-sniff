@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# kubectl-sniff: capture a pod's traffic and stream it into Wireshark.
+# SPDX-License-Identifier: MIT
+#
+# Shutdown never depends on opening a second connection: the client sends a heartbeat line over
+# the stdin of the capture's own `kubectl exec`. When stdin closes (Ctrl+C) or heartbeats stop
+# (network loss, killed client, suspended laptop), the remote side stops tcpdump and the debug
+# container by itself.
+
+set -euo pipefail
+
+IMAGE="${KUBECTL_SNIFF_IMAGE:-nicolaka/netshoot:latest}"
+CONTEXT="" KUBECONFIG_FILE="" NAMESPACE="" CONTAINER="" POD=""
+INTERFACE="any" FILTER="" OUTPUT="" MODE="auto" TTL=30
+TCPDUMP_EXTRA=()
+
+usage() {
+  cat <<'EOF'
+Usage: kubectl sniff POD [options] [-- TCPDUMP_ARGS...]
+
+Capture a pod's traffic and stream it into Wireshark. If the pod's container can already run
+tcpdump (installed, root, NET_RAW), it is used directly; otherwise an ephemeral debug container
+is injected.
+
+Options:
+  -n, --namespace NS     Namespace (default: the context's namespace)
+      --context CTX      Kube context (default: current context, resolved once at start)
+      --kubeconfig FILE  Kubeconfig file
+  -c, --container NAME   Container to try tcpdump in (default: the pod's default container)
+  -i, --interface IFACE  Interface inside the pod (default: any)
+  -f, --filter EXPR      tcpdump filter, e.g. '(port 80 or port 443)'
+  -o, --output DEST      Write pcap to a file, or to stdout with '-' (default: open Wireshark)
+  -I, --image IMAGE      Debug container image; must contain sh and tcpdump
+                         (default: $KUBECTL_SNIFF_IMAGE, else nicolaka/netshoot:latest)
+      --inject           Always inject a debug container
+      --no-inject        Never inject; fail if the pod cannot run tcpdump itself
+      --ttl SECONDS      Remote side stops itself after this long without contact
+                         (default: 30, minimum: 10)
+  -h, --help             Show this help
+
+Examples:
+  kubectl sniff my-pod
+  kubectl sniff -n prod my-pod -f 'host 10.0.0.1 && port 443'
+  kubectl sniff my-pod -o trace.pcap
+  kubectl sniff my-pod -o - | tshark -r -
+  kubectl sniff my-pod -- -s 96
+EOF
+}
+
+log() { printf '>> %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --?*=*) opt="${1%%=*}"; val="${1#*=}"; shift; set -- "$opt" "$val" "$@"; continue ;;
+    -n|--namespace|--context|--kubeconfig|-c|--container|-i|--interface|-f|--filter|-o|--output|-I|--image|--ttl)
+      [[ $# -ge 2 ]] || die "$1 needs a value"
+      case "$1" in
+        -n|--namespace) NAMESPACE="$2" ;;
+        --context)      CONTEXT="$2" ;;
+        --kubeconfig)   KUBECONFIG_FILE="$2" ;;
+        -c|--container) CONTAINER="$2" ;;
+        -i|--interface) INTERFACE="$2" ;;
+        -f|--filter)    FILTER="$2" ;;
+        -o|--output)    OUTPUT="$2" ;;
+        -I|--image)     IMAGE="$2" ;;
+        --ttl)          TTL="$2" ;;
+      esac
+      shift 2 ;;
+    --inject)    MODE="inject"; shift ;;
+    --no-inject) MODE="exec"; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --)          shift; TCPDUMP_EXTRA=("$@"); break ;;
+    -*)          usage >&2; die "unknown option: $1" ;;
+    *)           [[ -z "$POD" ]] || die "only one pod can be given"
+                 POD="${1#pod/}"; shift ;;
+  esac
+done
+
+[[ -n "$POD" ]] || { usage >&2; exit 2; }
+[[ "$TTL" =~ ^[1-9][0-9]{0,5}$ && "$TTL" -ge 10 ]] || die "--ttl must be a number of seconds, at least 10"
+command -v kubectl >/dev/null || die "kubectl not found in PATH"
+[[ -n "$OUTPUT" ]] || command -v wireshark >/dev/null || die "wireshark not found in PATH; use -o FILE or -o -"
+
+# Pin the context and namespace, so switching context elsewhere mid-capture changes nothing here.
+KUBE=(kubectl)
+[[ -z "$KUBECONFIG_FILE" ]] || KUBE+=("--kubeconfig=$KUBECONFIG_FILE")
+[[ -n "$CONTEXT" ]] || CONTEXT=$("${KUBE[@]}" config current-context 2>/dev/null || true)
+[[ -z "$CONTEXT" ]] || KUBE+=("--context=$CONTEXT")
+[[ -n "$NAMESPACE" ]] || NAMESPACE=$("${KUBE[@]}" config view --minify -o 'jsonpath={..namespace}' 2>/dev/null || true)
+NAMESPACE="${NAMESPACE:-default}"
+KUBE+=("--namespace=$NAMESPACE")
+
+# ---- Remote scripts: POSIX sh only (dash, busybox, bash) ----
+
+# Can this container run tcpdump itself? Root and CAP_NET_RAW (bit 13) are needed.
+PROBE='command -v tcpdump >/dev/null && [ "$(id -u)" = 0 ] &&
+while read -r k v; do [ "$k" = CapEff: ] && exit $(( (0x$v & 0x2000) == 0 )); done </proc/self/status
+exit 1'
+
+# Files private to the debug container (its own filesystem, even with a shared PID namespace).
+BEAT_FILE=/tmp/kubectl-sniff.beat
+STOP_FILE=/tmp/kubectl-sniff.stop
+
+# Debug container's main process. Exits on the stop file, on SIGTERM, or without heartbeats.
+# tcpdump is not the main process because a container's stdout is written to its log.
+KEEPER='ttl=$1 beat=$2 stop=$3 n=0
+trap "exit 0" TERM INT
+while [ "$n" -lt "$ttl" ] && [ ! -e "$stop" ]; do
+  if [ -e "$beat" ]; then rm -f "$beat"; n=0; fi
+  sleep 1; n=$((n + 1))
+done
+exit 0'
+
+# Runs tcpdump; stops it on stdin EOF or after ttl seconds without a heartbeat line on stdin.
+# Only tcpdump writes to stdout.
+CAPTURE='ttl=$1 beat=$2 stop=$3; shift 3
+exec 3<&0
+tcpdump "$@" </dev/null 3<&- &
+t=$!
+exec >/dev/null
+n=0
+trap "n=0" USR1
+trap "n=$ttl" TERM INT HUP
+( while read -r _; do [ -z "$beat" ] || : >"$beat"; kill -USR1 $$; done; kill -TERM $$ ) <&3 3<&- 2>/dev/null &
+r=$!
+exec 3<&-
+while kill -0 "$t" 2>/dev/null && [ "$n" -lt "$ttl" ]; do sleep 1; n=$((n + 1)); done
+kill -TERM "$t" 2>/dev/null
+i=0
+while kill -0 "$t" 2>/dev/null && [ "$i" -lt 2 ]; do sleep 1; i=$((i + 1)); done
+kill -KILL "$t" 2>/dev/null
+kill -TERM "$r" 2>/dev/null
+wait "$t"; rc=$?
+[ -z "$stop" ] || : >"$stop"
+exit "$rc"'
+
+# ---- Local state and cleanup ----
+
+TMP=$(mktemp -d)
+SNIFFER="" HB_PID="" CAP_PID="" VIEW_PID="" STOP="" CLEANED=""
+
+alive() { [[ -n "$1" ]] && kill -0 "$1" 2>/dev/null; }
+
+print_stop_command() {
+  local cmd
+  cmd=$(printf '%q ' "${KUBE[@]}" exec "$POD" -c "$SNIFFER" -- touch "$STOP_FILE")
+  printf '\n    %s\n\n' "${cmd% }" >&2
+}
+
+# Prints waiting, running, terminated, absent (not in the pod spec), or nothing if unknown.
+sniffer_state() {
+  local s
+  s=$("${KUBE[@]}" --request-timeout=5s get pod "$POD" -o \
+    "jsonpath={range .status.ephemeralContainerStatuses[?(@.name=='$SNIFFER')]}{.state}{end}" 2>/dev/null) || return 0
+  case "$s" in
+    '{"terminated"'*) echo terminated ;;
+    '{"running"'*)    echo running ;;
+    '{"waiting"'*)    echo "waiting $s" ;;
+    "") s=$("${KUBE[@]}" --request-timeout=5s get pod "$POD" -o 'jsonpath={.metadata.uid} {.spec.ephemeralContainers[*].name}' 2>/dev/null) || return 0
+        case "$s " in *" $SNIFFER "*) ;; *) echo absent ;; esac ;;
+  esac
+}
+
+cleanup() {
+  local rc=$? i state=""
+  [[ -z "$CLEANED" ]] || exit "$rc"
+  CLEANED=1
+  trap 'log "Forced quit."; rm -rf "$TMP"; exit 130' INT TERM HUP
+
+  # Closing the heartbeat pipe gives the remote side EOF: it stops tcpdump, then the container.
+  if alive "$HB_PID"; then kill "$HB_PID" 2>/dev/null || true; fi
+  for i in 1 2 3 4 5 6 7 8 9 10; do alive "$CAP_PID" || break; sleep 0.5; done
+  if alive "$CAP_PID"; then kill "$CAP_PID" 2>/dev/null || true; fi
+
+  if [[ -n "$SNIFFER" ]]; then
+    for i in 1 2 3 4 5 6; do
+      state=$(sniffer_state)
+      [[ "$state" != terminated ]] || break
+      sleep 1 || true
+    done
+    if [[ "$state" == terminated ]]; then
+      log "Debug container '$SNIFFER' stopped."
+    elif [[ "$state" == absent ]]; then
+      log "Debug container '$SNIFFER' was not created."
+    else
+      log "Could not confirm that debug container '$SNIFFER' stopped."
+      log "It stops by itself within about ${TTL}s (if it has not started yet: that long after starting)."
+      log "To stop it now:"
+      print_stop_command
+    fi
+  fi
+  rm -rf "$TMP"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'STOP=signal' INT TERM HUP
+
+# ---- Choose where tcpdump runs ----
+
+phase=$("${KUBE[@]}" get pod "$POD" -o 'jsonpath={.status.phase}') || die "cannot read pod '$POD' in namespace '$NAMESPACE'"
+[[ "$phase" == Running ]] || die "pod '$POD' is $phase, not Running"
+
+if [[ "$MODE" != inject ]]; then
+  if "${KUBE[@]}" exec "$POD" ${CONTAINER:+-c "$CONTAINER"} -- sh -c "$PROBE" >/dev/null 2>&1; then
+    MODE=exec
+  elif [[ "$MODE" == exec ]]; then
+    die "the container cannot run tcpdump itself (needs sh, tcpdump, root, and NET_RAW)"
+  else
+    MODE=inject
+  fi
+fi
+[[ -z "$STOP" ]] || exit 130
+
+if [[ "$MODE" == inject ]]; then
+  name="sniff-$(date +%s)-$$"
+  printf '%s' '{"securityContext":{"runAsUser":0,"runAsNonRoot":false,"capabilities":{"add":["NET_RAW"]}}}' >"$TMP/custom.json"
+  SNIFFER="$name"
+  log "Injecting debug container '$SNIFFER' ($IMAGE) into $NAMESPACE/$POD."
+  log "It stops on Ctrl+C, or by itself about ${TTL}s after losing contact. To stop it by hand:"
+  print_stop_command
+  log "(Kubernetes cannot remove it from the pod spec; a stopped entry stays until the pod is recreated.)"
+  if ! "${KUBE[@]}" debug "$POD" --attach=false --quiet --container="$SNIFFER" --image="$IMAGE" \
+    --image-pull-policy=IfNotPresent --profile=netadmin --custom="$TMP/custom.json" \
+    -- sh -c "$KEEPER" sh "$TTL" "$BEAT_FILE" "$STOP_FILE" >&2; then
+    # Interrupted: the request may still have been accepted, so let cleanup report on it.
+    [[ -z "$STOP" ]] || exit 130
+    # Rejected requests create nothing; a lost response (timeout) might have.
+    die "could not inject the debug container (see above); if the request timed out it may still start"
+  fi
+
+  i=0
+  while [[ -z "$STOP" ]]; do
+    state=$(sniffer_state)
+    case "$state" in
+      running) break ;;
+      terminated) die "debug container exited before the capture started" ;;
+      *ErrImagePull*|*ImagePullBackOff*|*InvalidImageName*|*CreateContainerConfigError*|*CreateContainerError*)
+        die "debug container cannot start: ${state#waiting }" ;;
+    esac
+    i=$((i + 1))
+    [[ "$i" -lt 120 ]] || die "debug container did not start in time"
+    sleep 1
+  done
+  [[ -z "$STOP" ]] || exit 130
+  target=(-c "$SNIFFER") beat="$BEAT_FILE" stop="$STOP_FILE"
+else
+  log "Using tcpdump inside $NAMESPACE/$POD; nothing is injected."
+  target=(${CONTAINER:+-c "$CONTAINER"}) beat="" stop=""
+fi
+
+# ---- Capture ----
+
+TCPDUMP_ARGS=(-i "$INTERFACE" -U -w - ${TCPDUMP_EXTRA[@]+"${TCPDUMP_EXTRA[@]}"})
+# One argument, so no shell ever parses the filter.
+[[ -z "$FILTER" ]] || TCPDUMP_ARGS+=(-- "$FILTER")
+
+mkfifo "$TMP/heartbeat" "$TMP/pcap"
+
+# `sleep` must not hold the pipe open, or killing this loop would not give the remote side EOF.
+# No TERM trap here: bash would only run it after `sleep` returns.
+heartbeat() {
+  trap '' INT
+  while kill -0 "$$" 2>/dev/null && echo; do sleep $((TTL / 6)) >/dev/null; done
+}
+heartbeat >"$TMP/heartbeat" 2>/dev/null &
+HB_PID=$!
+
+CMD=("${KUBE[@]}" exec -i "$POD" ${target[@]+"${target[@]}"} -- sh -c "$CAPTURE" sh "$TTL" "$beat" "$stop" "${TCPDUMP_ARGS[@]}")
+case "$OUTPUT" in
+  "")
+    # Own process group: Ctrl+C ends the capture but leaves Wireshark open with the packets.
+    set -m
+    wireshark -k -i - <"$TMP/pcap" >/dev/null 2>&1 &
+    VIEW_PID=$!
+    set +m
+    "${CMD[@]}" <"$TMP/heartbeat" >"$TMP/pcap" & ;;
+  -) "${CMD[@]}" <"$TMP/heartbeat" & ;;
+  *) "${CMD[@]}" <"$TMP/heartbeat" >"$OUTPUT" & ;;
+esac
+CAP_PID=$!
+
+log "Capturing (interface: $INTERFACE, filter: ${FILTER:-none}). Ctrl+C to stop."
+while [[ -z "$STOP" ]]; do
+  alive "$CAP_PID" || break
+  if [[ -n "$VIEW_PID" ]] && ! alive "$VIEW_PID"; then STOP=viewer; break; fi
+  sleep 0.5 || true
+done
+
+[[ -z "$STOP" ]] || exit 0
+rc=0
+wait "$CAP_PID" || rc=$?
+log "Capture ended (exit code $rc): tcpdump stopped or the connection was lost."
+exit "$rc"
